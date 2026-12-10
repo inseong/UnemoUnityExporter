@@ -11,7 +11,8 @@ namespace Unemo.Export
     [Serializable] internal class Catalog
     {
         public string format = "unemopkg";
-        public int version = 1;
+        public int version = 2;
+        public bool includesScriptSources;
         public string projectId, projectName, unityVersion;
         public List<string> buildScenes = new List<string>();
         public List<Record> assets = new List<Record>();
@@ -22,7 +23,14 @@ namespace Unemo.Export
     {
         public string id, kind, name, path, blob;
         public bool approximate;
-        public string colorSpace;
+        public string colorSpace, metaBlob;
+        [NonSerialized] HashSet<string> linked;
+        public void Link(string key)
+        {
+            if (string.IsNullOrEmpty(key) || key == id) return;
+            if (linked == null) linked = new HashSet<string>();
+            if (linked.Add(key)) dependencies.Add(key);
+        }
         public List<string> dependencies = new List<string>();
     }
 
@@ -39,6 +47,16 @@ namespace Unemo.Export
         public Quaternion rotation;
         public bool replaceMaterials;
         public string[] materials;
+    }
+    [Serializable] internal class ScriptBinding
+    {
+        public string id, type, assembly, scriptGuid, scriptFileId, serialized;
+        public bool enabled;
+        public List<FieldReference> references = new List<FieldReference>();
+    }
+    [Serializable] internal class FieldReference
+    {
+        public string field, globalId, nodeId, assetGuid, fileId;
     }
     [Serializable] internal class Node
     {
@@ -57,13 +75,17 @@ namespace Unemo.Export
         public List<string> unsupported = new List<string>();
         public List<GraphicData> graphics = new List<GraphicData>();
 
-        public bool CanInherit(Node original)
+        public List<ScriptBinding> scripts = new List<ScriptBinding>();
+
+        internal byte[] InheritedAttributes()
         {
-            var inherited = (Node)original.MemberwiseClone();
-            inherited.id = id; inherited.parent = parent; inherited.prefab = prefab; inherited.prefabNode = prefabNode;
-            inherited.name = name; inherited.position = position; inherited.rotation = rotation; inherited.scale = scale;
-            inherited.materials = materials;
-            return JsonUtility.ToJson(inherited) == JsonUtility.ToJson(this);
+            var shared = (Node)MemberwiseClone();
+            shared.id = shared.parent = shared.prefab = shared.prefabNode = shared.name = "";
+            shared.position = shared.scale = Vector3.zero;
+            shared.rotation = Quaternion.identity;
+            shared.materials = null;
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+                return hash.ComputeHash(Exporter.Json(shared));
         }
     }
     [Serializable] internal class GraphicData
@@ -91,52 +113,84 @@ namespace Unemo.Export
         public float pixelsPerUnit;
     }
 
-    internal static class Geometry
+    internal sealed class Geometry
     {
-        // UM01: Unity local axes in metres, Unity winding, UV origin at bottom left.
-        // Each submesh retains its own index list and material slot ordinal.
-        public static byte[] Encode(Mesh mesh)
+        Vector3[] positions, normals;
+        Vector2[] uv;
+        int[][] parts;
+        internal long Size { get; private set; }
+
+        // Copy Unity-owned buffers on the editor thread. Packing UM01 runs on the zip worker.
+        public static Geometry Capture(Mesh mesh)
         {
             using (var view = MeshUtility.AcquireReadOnlyMeshData(mesh))
-            using (var stream = new MemoryStream())
-            using (var writer = new BinaryWriter(stream))
             {
                 var data = view[0];
                 int n = data.vertexCount;
                 if (n == 0 || data.subMeshCount == 0) throw new NotSupportedException("Empty mesh");
-                using (var positions = new NativeArray<Vector3>(n, Allocator.Temp))
-                using (var normals = new NativeArray<Vector3>(n, Allocator.Temp))
-                using (var uv = new NativeArray<Vector2>(n, Allocator.Temp))
+                var result = new Geometry { Size = 12L + 32L * n, parts = new int[data.subMeshCount][] };
+                for (int i = 0; i < result.parts.Length; i++)
                 {
-                    data.GetVertices(positions);
-                    bool hasNormals = data.HasVertexAttribute(VertexAttribute.Normal);
-                    if (hasNormals) data.GetNormals(normals);
-                    if (data.HasVertexAttribute(VertexAttribute.TexCoord0)) data.GetUVs(0, uv);
-                    writer.Write(0x31304d55);
-                    writer.Write(n);
-                    writer.Write(data.subMeshCount);
-                    for (int i = 0; i < n; i++)
+                    var part = data.GetSubMesh(i);
+                    if (part.topology != MeshTopology.Triangles || part.indexCount == 0)
+                        throw new NotSupportedException("Only nonempty triangle submeshes are supported.");
+                    result.Size += 4L + 4L * part.indexCount;
+                }
+                if (result.Size > (512L << 20)) throw new NotSupportedException("Mesh exceeds the package entry limit");
+                using (var vectors = new NativeArray<Vector3>(n, Allocator.Temp))
+                {
+                    data.GetVertices(vectors);
+                    result.positions = vectors.ToArray();
+                    if (data.HasVertexAttribute(VertexAttribute.Normal))
                     {
-                        var p = positions[i];
-                        var v = hasNormals ? normals[i] : Vector3.up;
-                        writer.Write(p.x); writer.Write(p.y); writer.Write(p.z);
-                        writer.Write(v.x); writer.Write(v.y); writer.Write(v.z);
-                        writer.Write(uv[i].x); writer.Write(uv[i].y);
-                    }
-                    for (int i = 0; i < data.subMeshCount; i++)
-                    {
-                        var part = data.GetSubMesh(i);
-                        if (part.topology != MeshTopology.Triangles || part.indexCount == 0)
-                            throw new NotSupportedException("Only nonempty triangle submeshes are supported.");
-                        using (var indices = new NativeArray<int>(part.indexCount, Allocator.Temp))
-                        {
-                            data.GetIndices(indices, i, true);
-                            writer.Write(indices.Length);
-                            foreach (int index in indices) writer.Write(index);
-                        }
+                        data.GetNormals(vectors);
+                        result.normals = vectors.ToArray();
                     }
                 }
-                return stream.ToArray();
+                if (data.HasVertexAttribute(VertexAttribute.TexCoord0))
+                {
+                    using (var coords = new NativeArray<Vector2>(n, Allocator.Temp))
+                    {
+                        data.GetUVs(0, coords);
+                        result.uv = coords.ToArray();
+                    }
+                }
+                for (int i = 0; i < result.parts.Length; i++)
+                    using (var indices = new NativeArray<int>(data.GetSubMesh(i).indexCount, Allocator.Temp))
+                    {
+                        data.GetIndices(indices, i, true);
+                        result.parts[i] = indices.ToArray();
+                    }
+                return result;
+            }
+        }
+
+        internal void Encode(Stream output, System.Threading.CancellationToken token)
+        {
+            using (var writer = new BinaryWriter(output, System.Text.Encoding.UTF8, true))
+            {
+                writer.Write(0x31304d55);
+                writer.Write(positions.Length);
+                writer.Write(parts.Length);
+                for (int i = 0; i < positions.Length; i++)
+                {
+                    if ((i & 8191) == 0) token.ThrowIfCancellationRequested();
+                    var p = positions[i];
+                    var n = normals == null ? Vector3.up : normals[i];
+                    var t = uv == null ? Vector2.zero : uv[i];
+                    writer.Write(p.x); writer.Write(p.y); writer.Write(p.z);
+                    writer.Write(n.x); writer.Write(n.y); writer.Write(n.z);
+                    writer.Write(t.x); writer.Write(t.y);
+                }
+                foreach (var part in parts)
+                {
+                    writer.Write(part.Length);
+                    for (int i = 0; i < part.Length; i++)
+                    {
+                        if ((i & 8191) == 0) token.ThrowIfCancellationRequested();
+                        writer.Write(part[i]);
+                    }
+                }
             }
         }
     }

@@ -1,9 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
-using System.Security.Cryptography;
 using System.Text;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -16,11 +14,23 @@ namespace Unemo.Export
     {
         readonly Catalog catalog = new Catalog();
         readonly Dictionary<string, Record> records = new Dictionary<string, Record>();
-        readonly Dictionary<string, Dictionary<string, Node>> prefabNodes = new Dictionary<string, Dictionary<string, Node>>();
-        readonly HashSet<string> blobs = new HashSet<string>();
         readonly HashSet<string> warnings = new HashSet<string>();
-        readonly ZipArchive archive;
-        Exporter(ZipArchive archive) { this.archive = archive; }
+        readonly Dictionary<string, Record> sources = new Dictionary<string, Record>(StringComparer.Ordinal);
+        readonly Queue<(string path, Record record)> files = new Queue<(string, Record)>();
+        readonly Queue<Record> scenes = new Queue<Record>();
+        readonly Queue<(Record record, GameObject prefab)> trees = new Queue<(Record, GameObject)>();
+        readonly PackageArchive archive;
+        readonly bool withScripts;
+        internal string CurrentPath { get; private set; }
+        internal int FileCount => sources.Count;
+        internal Catalog Catalog => catalog;
+
+        internal Exporter(PackageArchive archive, bool withScripts)
+        {
+            this.archive = archive;
+            this.withScripts = withScripts;
+            catalog.includesScriptSources = withScripts;
+        }
 
         [MenuItem("Tools/Unemo/Export Project...")]
         static void ExportProject() { Choose(false); }
@@ -30,10 +40,14 @@ namespace Unemo.Export
 
         static void Choose(bool selected)
         {
-            string[] paths = selected ? Selection.assetGUIDs.Select(AssetDatabase.GUIDToAssetPath).ToArray() : null;
-            if (selected && paths.Length == 0) { EditorUtility.DisplayDialog("Unemo Export", "Select a scene, prefab or asset in the Project window.", "OK"); return; }
+            if (ExportJob.Running) { Debug.LogWarning("An Unemo export is already running."); return; }
+            string[] guids = selected ? Selection.assetGUIDs : null;
+            if (selected && guids.Length == 0) { EditorUtility.DisplayDialog("Unemo Export", "Select files or folders under Assets.", "OK"); return; }
+            int choice = EditorUtility.DisplayDialogComplex("Unemo Export", "Include C# source files for porting in Unemo?",
+                "Include C# source", "Cancel", "Omit C# source");
+            if (choice == 1) return;
             string dest = EditorUtility.SaveFilePanel("Export saved assets to Unemo", "", Application.productName, "unemopkg");
-            if (dest.Length != 0) Export(dest, paths);
+            if (dest.Length != 0) ExportJob.Start(dest, guids?.Select(AssetDatabase.GUIDToAssetPath), choice == 0);
         }
 
         public static void Batch()
@@ -41,30 +55,18 @@ namespace Unemo.Export
             var args = Environment.GetCommandLineArgs();
             int i = Array.IndexOf(args, "-unemoOutput");
             if (i < 0 || i + 1 >= args.Length) throw new ArgumentException("Supply -unemoOutput <package.unemopkg>");
-            Export(args[i + 1], null);
+            Export(args[i + 1], null, !args.Contains("-unemoNoScriptSources"));
         }
 
-        public static void Export(string destination, string[] selected)
-        {
-            destination = Path.GetFullPath(destination);
-            if (!destination.EndsWith(".unemopkg", StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException("Choose a .unemopkg output file.");
-            Directory.CreateDirectory(Path.GetDirectoryName(destination));
-            string temp = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                using (var stream = File.Open(temp, FileMode.CreateNew))
-                using (var zip = new ZipArchive(stream, ZipArchiveMode.Create))
-                {
-                    var writer = new Exporter(zip);
-                    writer.Run(selected);
-                }
-                if (File.Exists(destination)) File.Replace(temp, destination, null);
-                else File.Move(temp, destination);
-                Debug.Log("Unemo export complete: " + destination);
-            }
-            finally { if (File.Exists(temp)) File.Delete(temp); }
-        }
+        public static bool IsExporting => ExportJob.Running;
+        // Returns the Unity Progress ID for status and cancellation.
+        public static int StartExport(string destination, string[] selected, bool includeScriptSources)
+            => ExportJob.Start(destination, selected, includeScriptSources);
+
+        // Keep the synchronous API for batch callers that consume the file on return.
+        public static void Export(string destination, string[] selected) => Export(destination, selected, true);
+        public static void Export(string destination, string[] selected, bool includeScriptSources)
+            => ExportJob.RunBlocking(destination, selected, includeScriptSources);
 
         static string Id(Object obj)
         {
@@ -74,51 +76,110 @@ namespace Unemo.Export
         }
         static string NodeId(GameObject obj) { return GlobalObjectId.GetGlobalObjectIdSlow(obj).ToString(); }
         internal static byte[] Json(object value) { return Encoding.UTF8.GetBytes(JsonUtility.ToJson(value)); }
-        void Write(string path, byte[] bytes)
+        // Only folders need a hierarchy walk. Individual file selections are O(selection).
+        IEnumerable<string> RootPaths(IEnumerable<string> selected)
         {
-            using (var output = archive.CreateEntry(path, System.IO.Compression.CompressionLevel.Fastest).Open())
-                output.Write(bytes, 0, bytes.Length);
+            var folders = new Queue<string>();
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string path in selected ?? new[] { "Assets" })
+            {
+                if (string.IsNullOrEmpty(path) || (path != "Assets" && !path.StartsWith("Assets/", StringComparison.Ordinal))) yield return null;
+                else if (AssetDatabase.IsValidFolder(path)) { folders.Enqueue(path); yield return null; }
+                else yield return path;
+            }
+            while (folders.Count != 0)
+            {
+                string folder = folders.Dequeue();
+                if (!visited.Add(folder)) { yield return null; continue; }
+                foreach (string child in AssetDatabase.GetSubFolders(folder)) { folders.Enqueue(child); yield return null; }
+                // Enumerate lazily. AssetPathToGUID below accepts only imported Unity assets.
+                foreach (var file in Directory.EnumerateFiles(folder))
+                    yield return file.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) ? null : file.Replace(Path.DirectorySeparatorChar, '/');
+                yield return null;
+            }
         }
-        string Blob(byte[] bytes)
-        {
-            string key;
-            using (var sha = SHA256.Create()) key = BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
-            if (blobs.Add(key)) Write("blobs/" + key, bytes);
-            return key;
-        }
-        void Run(string[] selection)
+
+        internal IEnumerable<int> Collect(IEnumerable<string> selected)
         {
             catalog.projectId = PlayerSettings.productGUID.ToString("N");
             catalog.projectName = Application.productName;
             catalog.unityVersion = Application.unityVersion;
-            var paths = AssetDatabase.GetAllAssetPaths().Where(p => p.StartsWith("Assets/", StringComparison.Ordinal) && !AssetDatabase.IsValidFolder(p));
-            if (selection != null)
-                paths = paths.Where(p => selection.Any(s => p == s || p.StartsWith(s + "/", StringComparison.Ordinal)));
-            foreach (var path in paths.OrderBy(p => p, StringComparer.Ordinal))
+            foreach (string path in RootPaths(selected))
             {
-                try
+                Source(path);
+                yield return 0;
+            }
+            while (files.Count > 0 || trees.Count > 0 || scenes.Count > 0)
+            {
+                if (trees.Count > 0 || files.Count == 0)
                 {
-                    if (path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase)) { SceneRecord(path); continue; }
-                    var objects = AssetDatabase.LoadAllAssetsAtPath(path);
-                    bool found = false;
-                    foreach (var obj in objects)
-                    {
-                        if (obj == null || Kind(obj) == null) continue;
-                        if (obj is GameObject && !AssetDatabase.IsMainAsset(obj)) continue;
-                        found = true;
-                        Reference(obj, null);
-                    }
-                    if (!found) warnings.Add(path + ": unsupported asset type");
+                    if (trees.Count == 0) trees.Enqueue((scenes.Dequeue(), null));
+                    foreach (var step in CaptureTree()) yield return step;
+                    continue;
                 }
-                catch (Exception e) { warnings.Add(path + ": " + e.Message); }
+                var (path, record) = files.Dequeue();
+                CurrentPath = path;
+                if (path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+                {
+                    SceneRecord(path);
+                    record.Link(AssetDatabase.AssetPathToGUID(path));
+                }
+                else if (MayContainVisuals(AssetDatabase.GetMainAssetTypeAtPath(path)))
+                {
+                    foreach (var obj in AssetDatabase.LoadAllAssetsAtPath(path))
+                    {
+                        if (obj && Kind(obj) != null && (!(obj is GameObject) || AssetDatabase.IsMainAsset(obj)))
+                            Reference(obj, record);
+                        yield return 0;
+                    }
+                }
+                foreach (var dependency in AssetDatabase.GetDependencies(path, false))
+                {
+                    record.Link(Source(dependency)?.id);
+                    yield return 0;
+                }
+                string physical = path;
+                if (path.StartsWith("Packages/", StringComparison.Ordinal))
+                {
+                    var package = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(path);
+                    if (package != null)
+                        physical = Path.Combine(package.resolvedPath, path.Substring(package.assetPath.Length + 1));
+                }
+                archive.Source(record, Path.GetFullPath(physical));
+                yield return 0;
             }
             foreach (var scene in EditorBuildSettings.scenes)
+            {
                 if (scene.enabled) catalog.buildScenes.Add(AssetDatabase.AssetPathToGUID(scene.path));
-            catalog.assets = records.Values.OrderBy(r => r.id, StringComparer.Ordinal).ToList();
-            catalog.warnings = warnings.OrderBy(w => w, StringComparer.Ordinal).ToList();
-            if (catalog.assets.Count == 0) throw new InvalidDataException("No supported saved assets were exported.");
-            Write("manifest.json", Json(catalog));
+                yield return 0;
+            }
+            if (records.Count == 0) throw new InvalidDataException("No exportable assets in the selection.");
+            catalog.warnings.AddRange(warnings);
         }
+
+        static bool MayContainVisuals(Type type) => type != null && (typeof(GameObject).IsAssignableFrom(type)
+            || typeof(Material).IsAssignableFrom(type) || typeof(Texture2D).IsAssignableFrom(type)
+            || typeof(Mesh).IsAssignableFrom(type) || typeof(Sprite).IsAssignableFrom(type)
+            || typeof(ScriptableObject).IsAssignableFrom(type));
+
+        Record Source(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !(path.StartsWith("Assets/", StringComparison.Ordinal)
+                || path.StartsWith("Packages/", StringComparison.Ordinal))) return null;
+            if (sources.TryGetValue(path, out var existing)) return existing;
+            var ext = Path.GetExtension(path);
+            bool script = ext.Equals(".cs", StringComparison.OrdinalIgnoreCase);
+            if ((!withScripts && script) || ext.Equals(".unemopkg", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".tmp", StringComparison.OrdinalIgnoreCase) || AssetDatabase.IsValidFolder(path)) return null;
+            string guid = AssetDatabase.AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets);
+            if (string.IsNullOrEmpty(guid)) return null;
+            if (records.TryGetValue("source:" + guid, out existing)) return existing;
+            var record = Add("source:" + guid, script ? "script" : "source", Path.GetFileName(path), path);
+            sources.Add(path, record); // Mark before expanding direct dependencies, including cycles.
+            files.Enqueue((path, record));
+            return record;
+        }
+
         static string Kind(Object obj)
         {
             if (obj is GameObject) return "prefab";
@@ -132,12 +193,8 @@ namespace Unemo.Export
         {
             var r = new Record { id = id, kind = kind, name = name, path = path };
             records.Add(id, r);
+            catalog.assets.Add(r);
             return r;
-        }
-        static void Link(Record owner, string id)
-        {
-            if (owner != null && !string.IsNullOrEmpty(id) && owner.id != id && !owner.dependencies.Contains(id))
-                owner.dependencies.Add(id);
         }
         string Reference(Object obj, Record owner)
         {
@@ -151,31 +208,35 @@ namespace Unemo.Export
                     string kind = Kind(obj);
                     if (kind == null) throw new NotSupportedException(obj.GetType().Name);
                     var r = Add(id, kind, obj.name, AssetDatabase.GetAssetPath(obj));
-                    byte[] bytes;
-                    if (obj is Mesh mesh) bytes = Geometry.Encode(mesh);
+                    r.Link(Source(r.path)?.id);
+                    if (obj is Mesh mesh) archive.Mesh(r, Geometry.Capture(mesh));
                     else if (obj is Texture2D texture)
                     {
                         r.colorSpace = texture.isDataSRGB ? "sRGB" : "linear";
-                        bytes = TextureBytes(texture);
+                        TexturePayload(r, texture);
                     }
-                    else if (obj is Material mat) bytes = Json(MaterialData(mat, r));
+                    else if (obj is Material mat) archive.Payload(r, Json(MaterialData(mat, r)));
                     else if (obj is Sprite sprite)
                     {
                         if (sprite.packed && sprite.packingRotation != SpritePackingRotation.None)
                             throw new NotSupportedException("Rotated packed sprite");
                         var rect = sprite.packed ? sprite.textureRect : sprite.rect;
-                        bytes = Json(new SpriteData { texture = Reference(sprite.texture, r), rect = rect,
-                            pivot = sprite.pivot - (sprite.packed ? sprite.textureRectOffset : Vector2.zero), pixelsPerUnit = sprite.pixelsPerUnit });
+                        archive.Payload(r, Json(new SpriteData { texture = Reference(sprite.texture, r), rect = rect,
+                            pivot = sprite.pivot - (sprite.packed ? sprite.textureRectOffset : Vector2.zero), pixelsPerUnit = sprite.pixelsPerUnit }));
                     }
-                    else bytes = Json(Tree(new[] {(GameObject)obj}, r));
-                    r.blob = Blob(bytes);
+                    else
+                    {
+                        trees.Enqueue((r, (GameObject)obj));
+                        owner?.Link(id);
+                        return id;
+                    }
                 }
-                Link(owner, id);
+                owner?.Link(id);
                 return id;
             }
             catch (Exception e)
             {
-                if (id != null) records.Remove(id);
+                if (id != null && records.TryGetValue(id, out var failed)) { records.Remove(id); catalog.assets.Remove(failed); }
                 if (owner != null) owner.approximate = true;
                 warnings.Add(AssetDatabase.GetAssetPath(obj) + " / " + obj.name + ": " + e.Message);
                 return null;
@@ -185,112 +246,183 @@ namespace Unemo.Export
         {
             string id = AssetDatabase.AssetPathToGUID(path);
             if (records.ContainsKey(id)) return;
-            var scene = EditorSceneManager.OpenPreviewScene(path);
+            var r = Add(id, "scene", Path.GetFileNameWithoutExtension(path), path);
+            r.Link(Source(path)?.id);
+            scenes.Enqueue(r);
+        }
+
+        IEnumerable<int> CaptureTree()
+        {
+            var (owner, prefab) = trees.Dequeue();
+            CurrentPath = owner.path;
+            UnityEngine.SceneManagement.Scene scene = default;
             try
             {
-                var r = Add(id, "scene", scene.name, path);
-                r.blob = Blob(Json(Tree(scene.GetRootGameObjects(), r)));
-            }
-            catch { records.Remove(id); throw; }
-            finally { EditorSceneManager.ClosePreviewScene(scene); }
-        }
-        Hierarchy Tree(IEnumerable<GameObject> roots, Record owner)
-        {
-            var hierarchy = new Hierarchy();
-            foreach (var root in roots) Visit(root, "", hierarchy, owner);
-            if (owner.kind == "prefab") prefabNodes[owner.id] = hierarchy.nodes.ToDictionary(n => n.id);
-            var concrete = new List<Node>();
-            for (int i = 0; i < hierarchy.nodes.Count; i++)
-            {
-                var n = hierarchy.nodes[i];
-                if (n.unsupported.Count > 0) owner.approximate = true;
-                if (string.IsNullOrEmpty(n.prefab) || !prefabNodes.TryGetValue(n.prefab, out var source) ||
-                    !source.TryGetValue(n.prefabNode, out var original) || !n.CanInherit(original))
+                var pending = new Stack<(GameObject go, string parent)>();
+                if (owner.kind == "scene")
                 {
-                    concrete.Add(n);
-                    continue;
+                    scene = EditorSceneManager.OpenPreviewScene(owner.path);
+                    var roots = scene.GetRootGameObjects();
+                    for (int i = roots.Length - 1; i >= 0; i--)
+                    {
+                        pending.Push((roots[i], ""));
+                        yield return 0;
+                    }
                 }
-                bool replace = !(n.materials ?? Array.Empty<string>()).SequenceEqual(original.materials ?? Array.Empty<string>());
-                hierarchy.instances.Add(new InstanceNode { ordinal = i, id = n.id, parent = n.parent, prefab = n.prefab,
-                    prefabNode = n.prefabNode, name = n.name, position = n.position, rotation = n.rotation, scale = n.scale,
-                    replaceMaterials = replace, materials = replace ? n.materials : null });
+                else pending.Push((prefab, ""));
+                var hierarchy = new Hierarchy();
+                while (pending.Count > 0)
+                {
+                    var (go, parent) = pending.Pop();
+                    var node = NewNode(go, parent, owner);
+                    hierarchy.nodes.Add(node);
+                    foreach (var component in go.GetComponents<Component>())
+                    {
+                        foreach (var step in ReadComponent(component, go, node, owner)) yield return step;
+                        if (component is MonoBehaviour behaviour)
+                            foreach (var step in CaptureScript(behaviour, node, owner)) yield return step;
+                        yield return 0;
+                    }
+                    if (node.unsupported.Count != 0) owner.approximate = true;
+                    for (int i = go.transform.childCount - 1; i >= 0; i--)
+                    {
+                        pending.Push((go.transform.GetChild(i).gameObject, node.id));
+                        yield return 0;
+                    }
+                }
+                archive.HierarchyPayload(owner, hierarchy);
             }
-            hierarchy.nodes = concrete;
-            return hierarchy;
+            finally { if (scene.IsValid()) EditorSceneManager.ClosePreviewScene(scene); }
+            yield return 0;
         }
-        void Visit(GameObject go, string parent, Hierarchy hierarchy, Record owner)
+
+        Node NewNode(GameObject go, string parent, Record owner)
         {
             var tr = go.transform;
             var n = new Node { id = NodeId(go), parent = parent, name = go.name, active = go.activeSelf,
                 tag = go.tag, layer = go.layer, position = tr.localPosition, rotation = tr.localRotation, scale = tr.localScale };
-            hierarchy.nodes.Add(n);
             var source = PrefabUtility.GetCorrespondingObjectFromSource(go);
             if (source)
             {
                 var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(AssetDatabase.GetAssetPath(source));
                 if (prefab && Id(prefab) != owner.id) { n.prefab = Reference(prefab, owner); n.prefabNode = NodeId(source); }
             }
-            foreach (var c in go.GetComponents<Component>())
-            {
-                if (!c) { n.unsupported.Add("Missing script"); continue; }
-                if (c is Transform || c is MeshFilter) continue;
-                if (c is Renderer ren && !ren.enabled) continue;
-                if (c is MeshRenderer || c is SkinnedMeshRenderer)
-                {
-                    var skinned = c as SkinnedMeshRenderer;
-                    var filter = go.GetComponent<MeshFilter>();
-                    var mesh = skinned ? skinned.sharedMesh : filter ? filter.sharedMesh : null;
-                    n.mesh = Reference(mesh, owner);
-                    n.materials = ((Renderer)c).sharedMaterials.Select(m => Reference(m, owner)).ToArray();
-                    if (skinned) n.unsupported.Add("Skin deformation and animation");
-                }
-                else if (c is SpriteRenderer sprite)
-                {
-                    n.sprite = Reference(sprite.sprite, owner); n.spriteColor = sprite.color;
-                    n.flipX = sprite.flipX; n.flipY = sprite.flipY; n.order = sprite.sortingOrder;
-                }
-                else if (c is Camera cam && cam.enabled)
-                {
-                    n.hasCamera = true; n.ortho = cam.orthographic; n.orthoSize = cam.orthographicSize;
-                    n.fov = cam.fieldOfView; n.near = cam.nearClipPlane; n.far = cam.farClipPlane;
-                }
-                else if (c is Light light && light.enabled && (light.type == LightType.Directional || light.type == LightType.Point || light.type == LightType.Spot))
-                {
-                    n.light = light.type == LightType.Directional ? 0 : light.type == LightType.Point ? 1 : 2;
-                    n.lightColor = light.color; n.intensity = light.intensity; n.range = light.range; n.angle = light.spotAngle;
-                }
-                else if (c.GetType().FullName == "Unity.Scenes.SubScene")
-                {
-                    var so = new SerializedObject(c);
-                    var target = so.FindProperty("_SceneAsset")?.objectReferenceValue;
-                    if (target)
-                    {
-                        string path = AssetDatabase.GetAssetPath(target);
-                        SceneRecord(path);
-                        n.subScene = AssetDatabase.AssetPathToGUID(path);
-                        n.autoLoad = ((Behaviour)c).enabled && go.activeInHierarchy && (so.FindProperty("AutoLoadScene")?.boolValue ?? true);
-                        Link(owner, n.subScene);
-                    }
-                }
-                else if (!ReadGraphic(c, n, owner)) n.unsupported.Add(c.GetType().FullName);
-            }
-            foreach (Transform child in tr) Visit(child.gameObject, n.id, hierarchy, owner);
+            return n;
         }
-        // Resolve basic screen-space layout at the authored CanvasScaler reference resolution.
-        // Reading the typed serialized fields keeps UGUI and TMP optional package dependencies.
+
+        IEnumerable<int> ReadComponent(Component c, GameObject go, Node n, Record owner)
+        {
+            if (!c) { n.unsupported.Add("Missing script"); yield break; }
+            if (c is Transform || c is MeshFilter) yield break;
+            if (c is Renderer ren && !ren.enabled) yield break;
+            if (c is MeshRenderer || c is SkinnedMeshRenderer)
+            {
+                var skinned = c as SkinnedMeshRenderer;
+                var filter = go.GetComponent<MeshFilter>();
+                var mesh = skinned ? skinned.sharedMesh : filter ? filter.sharedMesh : null;
+                n.mesh = Reference(mesh, owner);
+                var materials = ((Renderer)c).sharedMaterials;
+                n.materials = new string[materials.Length];
+                for (int slot = 0; slot < materials.Length; slot++)
+                {
+                    n.materials[slot] = Reference(materials[slot], owner);
+                    yield return 0;
+                }
+                if (skinned) n.unsupported.Add("Skin deformation and animation");
+            }
+            else if (c is SpriteRenderer sprite)
+            {
+                n.sprite = Reference(sprite.sprite, owner); n.spriteColor = sprite.color;
+                n.flipX = sprite.flipX; n.flipY = sprite.flipY; n.order = sprite.sortingOrder;
+            }
+            else if (c is Camera cam && cam.enabled)
+            {
+                n.hasCamera = true; n.ortho = cam.orthographic; n.orthoSize = cam.orthographicSize;
+                n.fov = cam.fieldOfView; n.near = cam.nearClipPlane; n.far = cam.farClipPlane;
+            }
+            else if (c is Light light && light.enabled && (light.type == LightType.Directional || light.type == LightType.Point || light.type == LightType.Spot))
+            {
+                n.light = light.type == LightType.Directional ? 0 : light.type == LightType.Point ? 1 : 2;
+                n.lightColor = light.color; n.intensity = light.intensity; n.range = light.range; n.angle = light.spotAngle;
+            }
+            else if (c.GetType().FullName == "Unity.Scenes.SubScene")
+            {
+                var so = new SerializedObject(c);
+                var target = so.FindProperty("_SceneAsset")?.objectReferenceValue;
+                if (target)
+                {
+                    string path = AssetDatabase.GetAssetPath(target);
+                    SceneRecord(path);
+                    n.subScene = AssetDatabase.AssetPathToGUID(path);
+                    n.autoLoad = ((Behaviour)c).enabled && go.activeInHierarchy && (so.FindProperty("AutoLoadScene")?.boolValue ?? true);
+                    owner.Link(n.subScene);
+                }
+            }
+            else if (!ReadGraphic(c, n, owner)) n.unsupported.Add(c.GetType().FullName);
+        }
+        IEnumerable<int> CaptureScript(MonoBehaviour behaviour, Node node, Record owner)
+        {
+            var script = MonoScript.FromMonoBehaviour(behaviour);
+            var type = behaviour.GetType();
+            var binding = new ScriptBinding { id = GlobalObjectId.GetGlobalObjectIdSlow(behaviour).ToString(),
+                type = type.FullName, assembly = type.Assembly.GetName().Name, enabled = behaviour.enabled,
+                serialized = EditorJsonUtility.ToJson(behaviour) };
+            if (script && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(script, out string guid, out long local))
+            {
+                binding.scriptGuid = guid;
+                binding.scriptFileId = local.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                owner.Link(Source(AssetDatabase.GetAssetPath(script))?.id);
+            }
+            node.scripts.Add(binding);
+            using (var serialized = new SerializedObject(behaviour))
+            using (var prop = serialized.GetIterator())
+            {
+                var visited = new HashSet<long>();
+                bool descend = true;
+                while (prop.Next(descend))
+                {
+                    descend = prop.propertyType == SerializedPropertyType.Generic ||
+                        (prop.propertyType == SerializedPropertyType.ManagedReference && visited.Add(prop.managedReferenceId));
+                    if (prop.propertyType == SerializedPropertyType.ObjectReference)
+                    {
+                        var target = prop.objectReferenceValue;
+                        var field = new FieldReference { field = prop.propertyPath };
+                        if (target)
+                        {
+                            field.globalId = GlobalObjectId.GetGlobalObjectIdSlow(target).ToString();
+                            var targetNode = target is Component c ? c.gameObject : target as GameObject;
+                            if (targetNode) field.nodeId = NodeId(targetNode);
+                            if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(target, out string assetGuid, out long fileId))
+                            {
+                                field.assetGuid = assetGuid;
+                                field.fileId = fileId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                                owner.Link(Source(AssetDatabase.GetAssetPath(target))?.id);
+                            }
+                        }
+                        binding.references.Add(field);
+                    }
+                    yield return 0;
+                }
+            }
+        }
+
+        // Iterative layout also accommodates deeply nested Canvases.
         static Rect ReferenceRect(RectTransform tr, out float screenHeight)
         {
-            if (!(tr.parent is RectTransform parent))
+            var children = new Stack<RectTransform>();
+            while (tr.parent is RectTransform parent) { children.Push(tr); tr = parent; }
+            var scaler = tr.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().FullName == "UnityEngine.UI.CanvasScaler");
+            Vector2 size = scaler ? new SerializedObject(scaler).FindProperty("m_ReferenceResolution").vector2Value : new Vector2(1280, 720);
+            screenHeight = size.y;
+            var rect = new Rect(Vector2.zero, size);
+            while (children.Count != 0)
             {
-                var scaler = tr.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().FullName == "UnityEngine.UI.CanvasScaler");
-                Vector2 size = scaler ? new SerializedObject(scaler).FindProperty("m_ReferenceResolution").vector2Value : new Vector2(1280, 720);
-                screenHeight = size.y;
-                return new Rect(Vector2.zero, size);
+                var child = children.Pop();
+                Vector2 low = rect.min + Vector2.Scale(rect.size, child.anchorMin) + child.anchoredPosition - Vector2.Scale(child.sizeDelta, child.pivot);
+                Vector2 dimensions = Vector2.Scale(rect.size, child.anchorMax - child.anchorMin) + child.sizeDelta;
+                rect = new Rect(low, Vector2.Max(Vector2.zero, dimensions));
             }
-            var p = ReferenceRect(parent, out screenHeight);
-            Vector2 low = p.min + Vector2.Scale(p.size, tr.anchorMin) + tr.anchoredPosition - Vector2.Scale(tr.sizeDelta, tr.pivot);
-            Vector2 dimensions = Vector2.Scale(p.size, tr.anchorMax - tr.anchorMin) + tr.sizeDelta;
-            return new Rect(low, Vector2.Max(Vector2.zero, dimensions));
+            return rect;
         }
         bool ReadGraphic(Component component, Node node, Record owner)
         {
@@ -347,7 +479,7 @@ namespace Unemo.Export
             if (uv != null) { data.tiling = mat.GetTextureScale(uv); data.offset = mat.GetTextureOffset(uv); }
             return data;
         }
-        static byte[] TextureBytes(Texture2D texture)
+        void TexturePayload(Record record, Texture2D texture)
         {
             if (texture.width <= 0 || texture.height <= 0)
                 throw new NotSupportedException("Empty texture has no exportable pixels.");
@@ -359,7 +491,7 @@ namespace Unemo.Export
                 if (importer != null)
                 {
                     importer.GetSourceTextureWidthAndHeight(out int w, out int h);
-                    if (w == texture.width && h == texture.height) return File.ReadAllBytes(path);
+                    if (w == texture.width && h == texture.height) { archive.FilePayload(record, Path.GetFullPath(path)); return; }
                 }
             }
             var previous = RenderTexture.active;
@@ -371,8 +503,8 @@ namespace Unemo.Export
                 Graphics.Blit(texture, target);
                 RenderTexture.active = target;
                 copy.ReadPixels(new Rect(0, 0, texture.width, texture.height), 0, 0);
-                copy.Apply();
-                return copy.EncodeToPNG();
+                archive.Pixels(record, copy.GetRawTextureData<byte>().ToArray(), copy.graphicsFormat,
+                    (uint)copy.width, (uint)copy.height);
             }
             finally { RenderTexture.active = previous; RenderTexture.ReleaseTemporary(target); Object.DestroyImmediate(copy); }
         }
