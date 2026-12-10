@@ -1,0 +1,4 @@
+{
+  "name": "Unemo.Exporter.Editor",
+  "includePlatforms": ["Editor"]
+}
