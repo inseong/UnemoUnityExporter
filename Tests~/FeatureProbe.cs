@@ -103,6 +103,11 @@ public static class FeatureProbe
         effect.GetComponent<ParticleSystemRenderer>().sharedMaterial = color;
 
         var canvas = new GameObject("Canvas", typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler));
+        var group = canvas.AddComponent<CanvasGroup>();
+        group.alpha = .375f;
+        group.interactable = false;
+        group.blocksRaycasts = false;
+        group.ignoreParentGroups = true;
         var button = new GameObject("Button", typeof(RectTransform), typeof(Button));
         button.transform.SetParent(canvas.transform, false);
         UnityEditor.Events.UnityEventTools.AddPersistentListener(button.GetComponent<Button>().onClick, effect.Play);

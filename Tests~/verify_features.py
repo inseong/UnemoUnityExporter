@@ -102,6 +102,10 @@ def verify(package, extras=False):
         assert nav["areas"]["shape"][0] > 0 and nav["triangles"]["shape"][0] == 3 * nav["areas"]["shape"][0]
         widget, = [d for _, d in select("ui") if d["type"] == "UnityEngine.UI.Button"]
         assert any(row.get("value") == "Play" for row in widget["fields"])
+        group, = [d for _, d in select("ui", "/Main.unity") if d["type"] == "UnityEngine.CanvasGroup"]
+        settings = {row["path"]: row.get("value") for row in group["fields"]}
+        assert settings["m_Alpha"] == .375 and settings["m_Interactable"] is False
+        assert settings["m_BlocksRaycasts"] is False and settings["m_IgnoreParentGroups"] is True
         assert any(d["anchorMax"][0] > .79 and d["anchorMin"][1] > .19 for _, d in select("rectTransform"))
         sheet = one("particleFlipbook")
         assert sheet["grid"] == [4,4] and sheet["camera"] in components

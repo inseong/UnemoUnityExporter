@@ -30,6 +30,8 @@ With C# source enabled, project scripts mentioning `Resources` also include pref
 
 Exporter 1.1.3 records Canvas sorting overrides, sprite borders and RawImage textures. Importers can use these with the exported RectTransform anchors, offsets and pivot to lay out overlay UI at the target resolution.
 
+Exporter 1.1.4 also writes each `CanvasGroup` as a `ui` feature record. Its serialized fields preserve group opacity, interactability, raycast blocking and the option to ignore parent groups.
+
 Choose **Include C# source** or **Omit C# source**. Both choices preserve MonoBehaviour types, component and node IDs, field values and serialized object references.
 
 For large selections, the exporter visits each source asset once, including when dependencies form a cycle. It schedules AssetDatabase work in slices targeting 8 ms per editor update and runs hashing and ZIP compression on a background worker. Opening a large scene or reading a single mesh can take longer than one slice. Use Unity's **Progress** window to cancel. Canceling preserves any existing package at the destination.

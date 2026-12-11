@@ -244,7 +244,7 @@ namespace Unemo.Export
             else
             {
                 if (ns.StartsWith("Unity.Cinemachine", StringComparison.Ordinal) || ns.StartsWith("Cinemachine", StringComparison.Ordinal)) kind = "cameraRule";
-                else if (ns == "TMPro" || ns.StartsWith("UnityEngine.UI", StringComparison.Ordinal) || type.Name == "Canvas") kind = "ui";
+                else if (ns == "TMPro" || ns.StartsWith("UnityEngine.UI", StringComparison.Ordinal) || obj is Canvas || obj is CanvasGroup) kind = "ui";
                 else if (ns.StartsWith("Unity.AI.Navigation", StringComparison.Ordinal) || ns == "UnityEngine.AI") kind = "navigation";
                 else if (ns.StartsWith("UnityEngine.Localization", StringComparison.Ordinal)) kind = "localizedBinding";
                 else if (ns.StartsWith("UnityEngine.InputSystem", StringComparison.Ordinal)) kind = "inputBinding";
