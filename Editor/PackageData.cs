@@ -17,6 +17,19 @@ namespace Unemo.Export
         public List<string> buildScenes = new List<string>();
         public List<Record> assets = new List<Record>();
         public List<string> warnings = new List<string>();
+        public List<Feature> projectFeatures = new List<Feature>();
+        public List<Diagnostic> diagnostics = new List<Diagnostic>();
+    }
+
+    [Serializable] internal class Feature
+    {
+        public int version = 1;
+        public bool required = false;
+        public string kind, sourceId, nodeId, blob, status = "direct";
+    }
+    [Serializable] internal class Diagnostic
+    {
+        public string sourceId, property, status, reason;
     }
 
     [Serializable] internal class Record
@@ -24,6 +37,7 @@ namespace Unemo.Export
         public string id, kind, name, path, blob;
         public bool approximate;
         public string colorSpace, metaBlob;
+        public List<Feature> features = new List<Feature>();
         [NonSerialized] HashSet<string> linked;
         public void Link(string key)
         {

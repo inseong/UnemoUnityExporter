@@ -1,4 +1,14 @@
 {
   "name": "Unemo.Exporter.Editor",
-  "includePlatforms": ["Editor"]
+  "includePlatforms": ["Editor"],
+  "versionDefines": [
+    { "name": "com.unity.modules.particlesystem", "expression": "1.0.0", "define": "UNEMO_PARTICLES" },
+    { "name": "com.unity.modules.animation", "expression": "1.0.0", "define": "UNEMO_ANIMATION" },
+    { "name": "com.unity.modules.physics", "expression": "1.0.0", "define": "UNEMO_PHYSICS" },
+    { "name": "com.unity.modules.ai", "expression": "1.0.0", "define": "UNEMO_AI" },
+    { "name": "com.unity.modules.director", "expression": "1.0.0", "define": "UNEMO_DIRECTOR" },
+    { "name": "com.unity.modules.terrain", "expression": "1.0.0", "define": "UNEMO_TERRAIN" },
+    { "name": "com.unity.modules.tilemap", "expression": "1.0.0", "define": "UNEMO_TILEMAP" },
+    { "name": "com.unity.modules.audio", "expression": "1.0.0", "define": "UNEMO_AUDIO" }
+  ]
 }
