@@ -90,6 +90,12 @@ namespace Unemo.Export
 
         IEnumerable<int> ComponentFields(Component obj, Record owner, string kind, JObject data)
         {
+            if (obj is Canvas canvas)
+            {
+                data["renderMode"] = (int)canvas.renderMode;
+                data["sortingOrder"] = canvas.sortingOrder;
+                data["overrideSorting"] = canvas.overrideSorting;
+            }
             if (kind == "terrain") data["worldOrigin"] = V(obj.transform.position);
             if (kind == "particles") data["representation"] = "emitter";
             if (obj is Renderer renderer)

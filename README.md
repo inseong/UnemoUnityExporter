@@ -26,7 +26,9 @@ The `.unemopkg` format and its feature records have their own version numbers fo
 
 Use **Tools → Unemo → Export Project...** for the saved project or highlight files and folders under `Assets` and choose **Tools → Unemo → Export Selected Assets...**. Both commands collect original files, their available Unity `.meta` files and AssetDatabase dependencies, including serialized script fields.
 
-With C# source enabled, project scripts mentioning `Resources` also include prefabs, sprite textures, fonts and TMP font assets in project `Resources` folders. This supports keys assembled during play. Select other files loaded solely by code explicitly.
+With C# source enabled, project scripts mentioning `Resources` also include prefabs, textures, sprites, fonts and TMP font assets in project `Resources` folders. This supports keys assembled during play. Select other files loaded solely by code explicitly.
+
+Exporter 1.1.3 records Canvas sorting overrides, sprite borders and RawImage textures. Importers can use these with the exported RectTransform anchors, offsets and pivot to lay out overlay UI at the target resolution.
 
 Choose **Include C# source** or **Omit C# source**. Both choices preserve MonoBehaviour types, component and node IDs, field values and serialized object references.
 

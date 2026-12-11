@@ -104,7 +104,7 @@ namespace Unemo.Export
     }
     [Serializable] internal class GraphicData
     {
-        public string kind, text, sprite;
+        public string kind, text, sprite, texture;
         public Vector2 topLeft, size;
         public float fontSize;
         public Color color;
@@ -124,6 +124,7 @@ namespace Unemo.Export
         public string texture;
         public Rect rect;
         public Vector2 pivot;
+        public Vector4 border;
         public float pixelsPerUnit;
     }
 

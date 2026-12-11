@@ -147,7 +147,7 @@ namespace Unemo.Export
                                 var type = AssetDatabase.GetMainAssetTypeAtPath(assetPath);
                                 if (assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) || type == typeof(Font) ||
                                     type?.FullName == "TMPro.TMP_FontAsset" || type?.FullName == "UnityEngine.TextCore.Text.FontAsset" ||
-                                    AssetImporter.GetAtPath(assetPath) is TextureImporter tex && tex.textureType == TextureImporterType.Sprite)
+                                    type == typeof(Texture2D))
                                 {
                                     var resource = Source(assetPath);
                                     if (resource != null) uiResources.Add(resource.id);
@@ -261,7 +261,8 @@ namespace Unemo.Export
                             throw new NotSupportedException("Rotated packed sprite");
                         var rect = sprite.packed ? sprite.textureRect : sprite.rect;
                         archive.Payload(r, Json(new SpriteData { texture = Reference(sprite.texture, r), rect = rect,
-                            pivot = sprite.pivot - (sprite.packed ? sprite.textureRectOffset : Vector2.zero), pixelsPerUnit = sprite.pixelsPerUnit }));
+                            pivot = sprite.pivot - (sprite.packed ? sprite.textureRectOffset : Vector2.zero),
+                            border = sprite.border, pixelsPerUnit = sprite.pixelsPerUnit }));
                     }
                     else
                     {
@@ -482,17 +483,19 @@ namespace Unemo.Export
         bool ReadGraphic(Component component, Node node, Record owner)
         {
             string type = component.GetType().FullName;
-            if (type != "UnityEngine.UI.Image" && type != "UnityEngine.UI.Text" && type != "TMPro.TextMeshProUGUI")
+            bool raw = type == "UnityEngine.UI.RawImage";
+            if (!raw && type != "UnityEngine.UI.Image" && type != "UnityEngine.UI.Text" && type != "TMPro.TextMeshProUGUI")
                 return false;
             if (!((Behaviour)component).enabled) return true;
             if (!(component.transform is RectTransform tr)) return false;
             var fields = new SerializedObject(component);
             var rect = ReferenceRect(tr, out float screenHeight);
             bool tmp = type == "TMPro.TextMeshProUGUI";
-            var data = new GraphicData { kind = type == "UnityEngine.UI.Image" ? "image" : "text",
+            var data = new GraphicData { kind = raw ? "rawImage" : type == "UnityEngine.UI.Image" ? "image" : "text",
                 topLeft = new Vector2(rect.xMin, screenHeight - rect.yMax), size = rect.size,
                 color = fields.FindProperty(tmp ? "m_fontColor" : "m_Color")?.colorValue ?? Color.white };
-            if (data.kind == "image")
+            if (raw) data.texture = Reference(fields.FindProperty("m_Texture")?.objectReferenceValue, owner);
+            else if (data.kind == "image")
                 data.sprite = Reference(fields.FindProperty("m_Sprite")?.objectReferenceValue, owner);
             else
             {
