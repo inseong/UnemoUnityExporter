@@ -24,7 +24,9 @@ The `.unemopkg` format and its feature records have their own version numbers fo
 
 ## Export and open
 
-Use **Tools → Unemo → Export Project...** for the saved project or highlight files and folders under `Assets` and choose **Tools → Unemo → Export Selected Assets...**. In exporter 1.1, both commands collect original files, their available Unity `.meta` files and direct AssetDatabase dependencies transitively. This includes referenced package assets and assets used in serialized script fields. Add files referenced only by a string, reflection or ordinary C# code to the selection explicitly.
+Use **Tools → Unemo → Export Project...** for the saved project or highlight files and folders under `Assets` and choose **Tools → Unemo → Export Selected Assets...**. Both commands collect original files, their available Unity `.meta` files and AssetDatabase dependencies, including serialized script fields.
+
+With C# source enabled, project scripts mentioning `Resources` also include prefabs, sprite textures, fonts and TMP font assets in project `Resources` folders. This supports keys assembled during play. Select other files loaded solely by code explicitly.
 
 Choose **Include C# source** or **Omit C# source**. Both choices preserve MonoBehaviour types, component and node IDs, field values and serialized object references.
 

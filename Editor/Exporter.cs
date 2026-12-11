@@ -107,6 +107,7 @@ namespace Unemo.Export
 
         internal IEnumerable<int> Collect(IEnumerable<string> selected)
         {
+            List<string> uiResources = null;
             catalog.projectId = PlayerSettings.productGUID.ToString("N");
             catalog.projectName = Application.productName;
             catalog.unityVersion = Application.unityVersion;
@@ -129,6 +130,34 @@ namespace Unemo.Export
                 }
                 var (path, record) = files.Dequeue();
                 CurrentPath = path;
+                if (withScripts && path.StartsWith("Assets/", StringComparison.Ordinal) &&
+                    path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !path.Contains("/Editor/") &&
+                    File.ReadAllText(path).Contains("Resources"))
+                {
+                    if (uiResources == null)
+                    {
+                        uiResources = new List<string>();
+                        var folders = AssetDatabase.FindAssets("Resources t:DefaultAsset", new[] { "Assets" })
+                            .Select(AssetDatabase.GUIDToAssetPath).Where(p => p.EndsWith("/Resources", StringComparison.Ordinal) &&
+                                AssetDatabase.IsValidFolder(p) && !p.Contains("/Editor/"));
+                        foreach (var assetPath in RootPaths(folders))
+                        {
+                            if (assetPath != null && !assetPath.Contains("/Editor/"))
+                            {
+                                var type = AssetDatabase.GetMainAssetTypeAtPath(assetPath);
+                                if (assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) || type == typeof(Font) ||
+                                    type?.FullName == "TMPro.TMP_FontAsset" || type?.FullName == "UnityEngine.TextCore.Text.FontAsset" ||
+                                    AssetImporter.GetAtPath(assetPath) is TextureImporter tex && tex.textureType == TextureImporterType.Sprite)
+                                {
+                                    var resource = Source(assetPath);
+                                    if (resource != null) uiResources.Add(resource.id);
+                                }
+                            }
+                            yield return 0;
+                        }
+                    }
+                    foreach (var resource in uiResources) record.Link(resource);
+                }
                 if (path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
                 {
                     SceneRecord(path);
