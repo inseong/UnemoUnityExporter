@@ -19,18 +19,18 @@ namespace Unemo.Export
         int progress;
         double nextReport;
 
-        ExportJob(string path, IEnumerable<string> selection, bool includeScripts)
+        ExportJob(string path, IEnumerable<string> selection, bool includeScripts, bool bakeParticles)
         {
             destination = path;
             output = new PackageArchive(path);
-            exporter = new Exporter(output, includeScripts);
+            exporter = new Exporter(output, includeScripts, bakeParticles);
             steps = exporter.Collect(selection).GetEnumerator();
         }
 
-        internal static int Start(string path, IEnumerable<string> selection, bool includeScripts)
+        internal static int Start(string path, IEnumerable<string> selection, bool includeScripts, bool bakeParticles = false)
         {
             if (Running) throw new InvalidOperationException("An Unemo export is already running.");
-            var job = new ExportJob(path, selection, includeScripts);
+            var job = new ExportJob(path, selection, includeScripts, bakeParticles);
             interactive = job;
             job.progress = Progress.Start("Export Unemo package", "Finding assets");
             Progress.RegisterCancelCallback(job.progress, job.Cancel);
@@ -104,10 +104,10 @@ namespace Unemo.Export
             finally { Progress.Finish(progress, status); }
         }
 
-        internal static void RunBlocking(string path, string[] selection, bool includeScripts)
+        internal static void RunBlocking(string path, string[] selection, bool includeScripts, bool bakeParticles = false)
         {
             if (Running) throw new InvalidOperationException("An Unemo export is already running.");
-            using (var job = new ExportJob(path, selection, includeScripts))
+            using (var job = new ExportJob(path, selection, includeScripts, bakeParticles))
                 while (true)
                 {
                     if (job.output.Busy) { Thread.Sleep(1); continue; }

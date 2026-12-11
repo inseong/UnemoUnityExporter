@@ -10,7 +10,7 @@ using Object = UnityEngine.Object;
 
 namespace Unemo.Export
 {
-    public sealed class Exporter
+    public sealed partial class Exporter
     {
         readonly Catalog catalog = new Catalog();
         readonly Dictionary<string, Record> records = new Dictionary<string, Record>();
@@ -21,14 +21,16 @@ namespace Unemo.Export
         readonly Queue<(Record record, GameObject prefab)> trees = new Queue<(Record, GameObject)>();
         readonly PackageArchive archive;
         readonly bool withScripts;
+        readonly bool bakeParticles;
         internal string CurrentPath { get; private set; }
         internal int FileCount => sources.Count;
         internal Catalog Catalog => catalog;
 
-        internal Exporter(PackageArchive archive, bool withScripts)
+        internal Exporter(PackageArchive archive, bool withScripts, bool bakeParticles)
         {
             this.archive = archive;
             this.withScripts = withScripts;
+            this.bakeParticles = bakeParticles;
             catalog.includesScriptSources = withScripts;
         }
 
@@ -55,18 +57,22 @@ namespace Unemo.Export
             var args = Environment.GetCommandLineArgs();
             int i = Array.IndexOf(args, "-unemoOutput");
             if (i < 0 || i + 1 >= args.Length) throw new ArgumentException("Supply -unemoOutput <package.unemopkg>");
-            Export(args[i + 1], null, !args.Contains("-unemoNoScriptSources"));
+            Export(args[i + 1], null, !args.Contains("-unemoNoScriptSources"), args.Contains("-unemoBakeParticles"));
         }
 
         public static bool IsExporting => ExportJob.Running;
         // Returns the Unity Progress ID for status and cancellation.
         public static int StartExport(string destination, string[] selected, bool includeScriptSources)
             => ExportJob.Start(destination, selected, includeScriptSources);
+        public static int StartExport(string destination, string[] selected, bool includeScriptSources, bool bakeParticles)
+            => ExportJob.Start(destination, selected, includeScriptSources, bakeParticles);
 
         // Keep the synchronous API for batch callers that consume the file on return.
         public static void Export(string destination, string[] selected) => Export(destination, selected, true);
         public static void Export(string destination, string[] selected, bool includeScriptSources)
             => ExportJob.RunBlocking(destination, selected, includeScriptSources);
+        public static void Export(string destination, string[] selected, bool includeScriptSources, bool bakeParticles)
+            => ExportJob.RunBlocking(destination, selected, includeScriptSources, bakeParticles);
 
         static string Id(Object obj)
         {
@@ -104,6 +110,7 @@ namespace Unemo.Export
             catalog.projectId = PlayerSettings.productGUID.ToString("N");
             catalog.projectName = Application.productName;
             catalog.unityVersion = Application.unityVersion;
+            ProjectFeatures();
             foreach (string path in RootPaths(selected))
             {
                 Source(path);
@@ -115,6 +122,9 @@ namespace Unemo.Export
                 {
                     if (trees.Count == 0) trees.Enqueue((scenes.Dequeue(), null));
                     foreach (var step in CaptureTree()) yield return step;
+#if UNEMO_DIRECTOR
+                    foreach (var step in BakeCameras()) yield return step;
+#endif
                     continue;
                 }
                 var (path, record) = files.Dequeue();
@@ -124,28 +134,24 @@ namespace Unemo.Export
                     SceneRecord(path);
                     record.Link(AssetDatabase.AssetPathToGUID(path));
                 }
-                else if (MayContainVisuals(AssetDatabase.GetMainAssetTypeAtPath(path)))
+                else if (MayContainVisuals(AssetDatabase.GetMainAssetTypeAtPath(path)) || HasFeatureAssets(path))
                 {
                     foreach (var obj in AssetDatabase.LoadAllAssetsAtPath(path))
                     {
                         if (obj && Kind(obj) != null && (!(obj is GameObject) || AssetDatabase.IsMainAsset(obj)))
                             Reference(obj, record);
+                        if (obj && !(obj is GameObject) && !(obj is Component))
+                            foreach (var step in ExtractAsset(obj, record)) yield return step;
                         yield return 0;
                     }
                 }
+                foreach (var step in ExtractFile(record)) yield return step;
                 foreach (var dependency in AssetDatabase.GetDependencies(path, false))
                 {
                     record.Link(Source(dependency)?.id);
                     yield return 0;
                 }
-                string physical = path;
-                if (path.StartsWith("Packages/", StringComparison.Ordinal))
-                {
-                    var package = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(path);
-                    if (package != null)
-                        physical = Path.Combine(package.resolvedPath, path.Substring(package.assetPath.Length + 1));
-                }
-                archive.Source(record, Path.GetFullPath(physical));
+                archive.Source(record, Path.GetFullPath(PhysicalPath(path)));
                 yield return 0;
             }
             foreach (var scene in EditorBuildSettings.scenes)
@@ -154,6 +160,10 @@ namespace Unemo.Export
                 yield return 0;
             }
             if (records.Count == 0) throw new InvalidDataException("No exportable assets in the selection.");
+#if UNEMO_ANIMATION
+            foreach (var clip in humanoidClips.Except(bakedHumanoids))
+                Report(clip, "bakedPose", "unsupported", "Select a scene or prefab with this clip and its target humanoid Animator.");
+#endif
             catalog.warnings.AddRange(warnings);
         }
 
@@ -271,12 +281,17 @@ namespace Unemo.Export
                 }
                 else pending.Push((prefab, ""));
                 var hierarchy = new Hierarchy();
+                var identities = new Newtonsoft.Json.Linq.JArray();
                 while (pending.Count > 0)
                 {
                     var (go, parent) = pending.Pop();
                     var node = NewNode(go, parent, owner);
                     hierarchy.nodes.Add(node);
-                    foreach (var component in go.GetComponents<Component>())
+                    var components = go.GetComponents<Component>();
+                    identities.Add(new Newtonsoft.Json.Linq.JObject { ["node"] = node.id, ["object"] = Identity(go),
+                        ["components"] = new Newtonsoft.Json.Linq.JArray(components.Where(c => c).Select(c =>
+                            new Newtonsoft.Json.Linq.JObject { ["id"] = Identity(c), ["type"] = c.GetType().FullName })) });
+                    foreach (var component in components)
                     {
                         foreach (var step in ReadComponent(component, go, node, owner)) yield return step;
                         if (component is MonoBehaviour behaviour)
@@ -290,6 +305,9 @@ namespace Unemo.Export
                         yield return 0;
                     }
                 }
+                var index = new Feature { sourceId = owner.id, kind = "objectBindings" };
+                owner.features.Add(index);
+                archive.FeaturePayload(index, new Newtonsoft.Json.Linq.JObject { ["nodes"] = identities });
                 archive.HierarchyPayload(owner, hierarchy);
             }
             finally { if (scene.IsValid()) EditorSceneManager.ClosePreviewScene(scene); }
@@ -313,6 +331,8 @@ namespace Unemo.Export
         IEnumerable<int> ReadComponent(Component c, GameObject go, Node n, Record owner)
         {
             if (!c) { n.unsupported.Add("Missing script"); yield break; }
+            bool captured = false;
+            foreach (var step in ExtractComponent(c, n, owner, () => captured = true)) yield return step;
             if (c is Transform || c is MeshFilter) yield break;
             if (c is Renderer ren && !ren.enabled) yield break;
             if (c is MeshRenderer || c is SkinnedMeshRenderer)
@@ -328,7 +348,6 @@ namespace Unemo.Export
                     n.materials[slot] = Reference(materials[slot], owner);
                     yield return 0;
                 }
-                if (skinned) n.unsupported.Add("Skin deformation and animation");
             }
             else if (c is SpriteRenderer sprite)
             {
@@ -358,7 +377,11 @@ namespace Unemo.Export
                     owner.Link(n.subScene);
                 }
             }
-            else if (!ReadGraphic(c, n, owner)) n.unsupported.Add(c.GetType().FullName);
+            else if (!ReadGraphic(c, n, owner) && !captured)
+            {
+                n.unsupported.Add(c.GetType().FullName);
+                Report(Identity(c), "component", "unsupported", c.GetType().FullName + " requires an engine mapping.");
+            }
         }
         IEnumerable<int> CaptureScript(MonoBehaviour behaviour, Node node, Record owner)
         {
@@ -412,7 +435,10 @@ namespace Unemo.Export
             var children = new Stack<RectTransform>();
             while (tr.parent is RectTransform parent) { children.Push(tr); tr = parent; }
             var scaler = tr.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().FullName == "UnityEngine.UI.CanvasScaler");
-            Vector2 size = scaler ? new SerializedObject(scaler).FindProperty("m_ReferenceResolution").vector2Value : new Vector2(1280, 720);
+            Vector2 size = new Vector2(1280, 720);
+            if (scaler)
+                using (var fields = new SerializedObject(scaler))
+                    size = fields.FindProperty("m_ReferenceResolution").vector2Value;
             screenHeight = size.y;
             var rect = new Rect(Vector2.zero, size);
             while (children.Count != 0)

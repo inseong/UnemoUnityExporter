@@ -12,6 +12,16 @@ To install the tagged release directly, choose **Install package from git URL** 
 
 For a local checkout, use **Install package from disk** and select the root `package.json`.
 
+## Versioning
+
+Use three numbers in `package.json`. A public release called `1.2` is recorded as `1.2.0`.
+
+- For an internal improvement, increment the third number by one. For example, `1.1.3` becomes `1.1.4`.
+- When publishing an update, increment the second number and reset the third to zero. For example, the public release after `1.1.4` is `1.2.0`.
+- The project owner chooses the first number. When the exporter's architecture changes fundamentally, explain the impact and recommend a major version for the owner's decision. A new major series starts at `2.0.0`, for example.
+
+The `.unemopkg` format and its feature records have their own version numbers for reader compatibility.
+
 ## Export and open
 
 Use **Tools → Unemo → Export Project...** for the saved project or highlight files and folders under `Assets` and choose **Tools → Unemo → Export Selected Assets...**. In exporter 1.1, both commands collect original files, their available Unity `.meta` files and direct AssetDatabase dependencies transitively. This includes referenced package assets and assets used in serialized script fields. Add files referenced only by a string, reflection or ordinary C# code to the selection explicitly.
@@ -23,3 +33,13 @@ For large selections, the exporter visits each source asset once, including when
 Open **File → Import Unemo Package...** in a v2-compatible UnemoEditor. It converts supported visuals and archives the selected originals under `.nemo/imports/<project ID>/sources/`, outside the engine's script compilation directory. The import report links each script binding to an engine node. Source files can be skipped globally or individually. Unity gameplay code still requires porting. The updated importer also reads v1 packages.
 
 For batch export, run the Unity Editor with `-batchmode -quit -projectPath <project> -executeMethod Unemo.Export.Exporter.Batch -unemoOutput <output.unemopkg> -logFile <export.log>`. Add `-unemoNoScriptSources` to omit C# source. Editor tools can call `Exporter.StartExport(destination, selectedPaths, includeScriptSources)` and monitor or cancel its Unity Progress ID. `Exporter.Export` remains synchronous for batch integrations.
+
+### Animation, world and gameplay data
+
+The same selection and batch commands now write versioned feature records alongside the existing v2 assets. They carry animation and skinning, camera sequences, materials and shader graphs, ScriptableObjects, terrain, tilemaps, fonts, UI, physics, input, audio, navigation, particles and localization. Unity modules and installed package types determine which extractors run. A v2 importer can continue to use the original scene, mesh, material and source records. Engine playback support depends on the feature handlers in that importer.
+
+Select a prefab or scene with the target Animator to include character-specific humanoid and foot-IK samples. Selecting a clip alone preserves its curves and events. Directors with bound cameras include final lens and pose samples on both sides of shot boundaries. Gameplay cameras retain their tracking settings.
+
+Particle emitters retain their simulation settings. For fixed-view effects, add `-unemoBakeParticles` to batch export or pass `bakeParticles: true` as the fourth argument to `Export` or `StartExport`. Each selected scene needs a single enabled camera tagged `MainCamera` to produce these sheets. The exporter samples a private preview and reports the camera, projection and random seed.
+
+The package layout, units, binary arrays and loss diagnostics are in the [feature record reference](Documentation~/feature-records.md). Run the Unity integration fixture from the package checkout with `python Tests~/verify_features.py --unity "<path to Unity.exe>"`. Add `--extras` to exercise Localization and 2D Tilemap Extras.

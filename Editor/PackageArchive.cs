@@ -89,6 +89,21 @@ namespace Unemo.Export
             pending.Add(() => { using (var stream = new MemoryStream(bytes, false)) record.blob = Blob(stream); });
         }
 
+        internal void Data(byte[] bytes, Action<string> setHash)
+        {
+            pendingBytes += bytes.Length;
+            pending.Add(() => { using (var stream = new MemoryStream(bytes, false)) setHash(Blob(stream)); });
+        }
+
+        internal void FeaturePayload(Feature feature, Newtonsoft.Json.Linq.JObject data)
+        {
+            // Binary jobs queued first fill their descriptors before this JSON is written.
+            pending.Add(() => {
+                var bytes = Encoding.UTF8.GetBytes(data.ToString(Newtonsoft.Json.Formatting.None));
+                using (var stream = new MemoryStream(bytes, false)) feature.blob = Blob(stream);
+            });
+        }
+
         internal void HierarchyPayload(Record record, Hierarchy hierarchy)
         {
             // The hierarchy now belongs to the worker and contains only DTOs.
